@@ -15,6 +15,14 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger("mcp-tesla")
 
+# Import command signer
+try:
+    from .signer import TeslaCommandSigner
+    SIGNER_AVAILABLE = True
+except Exception as e:
+    logger.warning(f"Command signing not available: {e}")
+    SIGNER_AVAILABLE = False
+
 
 class TeslaCredentials(BaseModel):
     """Tesla OAuth credentials."""
@@ -48,8 +56,8 @@ class TeslaClient:
     """Client for Tesla Fleet API."""
 
     # Tesla Fleet API base URLs
-    AUTH_URL = "https://auth.tesla.com/oauth2/v3"
-    API_BASE_URL = "https://fleet-api.prd.na.vn.cloud.tesla.com"
+    AUTH_URL = "https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3"
+    API_BASE_URL = "https://fleet-api.prd.eu.vn.cloud.tesla.com"
 
     def __init__(
         self,
@@ -66,9 +74,12 @@ class TeslaClient:
         """
         self.client_id = client_id or os.getenv("TESLA_CLIENT_ID")
         self.client_secret = client_secret or os.getenv("TESLA_CLIENT_SECRET")
-        self.redirect_uri = redirect_uri or os.getenv(
-            "TESLA_REDIRECT_URI", "http://localhost:8888/callback"
-        )
+        self.redirect_uri = redirect_uri or os.getenv("TESLA_REDIRECT_URI")
+        
+        if not self.redirect_uri:
+            raise TeslaAuthenticationError(
+                "TESLA_REDIRECT_URI must be set (e.g., http://localhost:8888/callback or https://tesla.kien.cc/callback)"
+            )
 
         if not self.client_id or not self.client_secret:
             raise TeslaAuthenticationError(
@@ -82,6 +93,15 @@ class TeslaClient:
         self._load_credentials()
 
         self.client = httpx.Client(timeout=30.0)
+        
+        # Initialize command signer if available
+        self.signer = None
+        if SIGNER_AVAILABLE:
+            try:
+                self.signer = TeslaCommandSigner()
+                logger.info("Command signing enabled")
+            except Exception as e:
+                logger.warning(f"Could not initialize signer: {e}")
 
     def _load_credentials(self) -> None:
         """Load credentials from disk."""
@@ -186,9 +206,29 @@ class TeslaClient:
 
         # Parse port from redirect URI
         parsed_uri = urlparse(self.redirect_uri)
-        port = parsed_uri.port or 8888
+        port = parsed_uri.port
+        
+        # If no port specified, use 80 for http, 443 for https, or default to 8888
+        if port is None:
+            if parsed_uri.scheme == 'https':
+                port = 443
+            elif parsed_uri.scheme == 'http':
+                port = 80
+            else:
+                port = 8888
+        
+        # For remote domains (not localhost), we need to listen on all interfaces
+        # and use a different port that can be tunneled
+        hostname = parsed_uri.hostname
+        if hostname and hostname not in ['localhost', '127.0.0.1']:
+            # Use a local port for tunnel/reverse proxy
+            port = int(os.getenv('TESLA_CALLBACK_PORT', '8888'))
+            logger.info(f"Remote domain detected: {hostname}")
+            logger.info(f"Starting local server on port {port}")
+            logger.info(f"Make sure {hostname} points to localhost:{port}")
+            logger.info(f"Use: cloudflared tunnel or ngrok http {port} --hostname={hostname}")
 
-        server = HTTPServer(("localhost", port), CallbackHandler)
+        server = HTTPServer(("0.0.0.0", port), CallbackHandler)
         logger.info(f"Waiting for callback on port {port}...")
 
         # Handle one request
@@ -406,7 +446,13 @@ class TeslaClient:
         Returns:
             Command response
         """
-        json_data = params if params else None
+        # If signer is available, sign the command
+        if self.signer:
+            signed = self.signer.sign_command(command, params if params else None)
+            json_data = signed
+        else:
+            json_data = params if params else None
+        
         response = self._api_request(
             "POST",
             f"/api/1/vehicles/{vehicle_id}/command/{command}",
